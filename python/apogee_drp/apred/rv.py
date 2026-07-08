@@ -83,6 +83,10 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     else:
         allvisits = db.query('visit',cols='*',where="apogee_id='"+star+"' and telescope='"+telescope+"' and apred_vers='"+apred+"' and mjd<="+str(mjd))
     db.close()
+    # No visits
+    if len(allvisits)==0:
+        logger.info('No visit files found')
+        return    
     # Sometimes "field" has leading spaces
     allvisits['field'] = np.char.array(allvisits['field']).strip()
     nallvisits = len(allvisits)
@@ -91,13 +95,17 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         return
     logger.info('%d visit file(s) found' % nallvisits)
     allvisits = Table(allvisits)
-    # Change datatype of STARFLAG to 64-bit
-    allvisits['starflag'] = allvisits['starflag'].astype(np.uint64)
-
+    # Change datatype of VISITFLAG to 64-bit
+    allvisits['visitflag'] = allvisits['visitflag'].astype(np.uint64)
+    # Add goodvisit column, default to bad
+    allvisits['goodvisit'] = False
+    
     # Reset all the RV flags
     starmask = bitmask.StarBitMask()
-    for c in ['RV_SUSPECT','RV_FAIL','RV_REJECT','MULTIPLE_SUSPECT','SUSPECT_BROAD_LINES']:
-        allvisits['starflag'] &= ~starmask.getval(c)
+    rvflags = ['SUSPECT_RV_COMBINATION','SUSPECT_BROAD_LINES','BAD_RV_COMBINATION','RV_REJECT','RV_SUSPECT',
+               'MULTIPLE_SUSPECT','RV_FAIL','SUSPECT_ROTATION']
+    for c in rvflags:
+        allvisits['visitflag'] &= ~starmask.getval(c)
     
     # Get the star version number
     #  this is the largest MJD5 in the FULL list of visits
@@ -107,7 +115,6 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         # If MJD is input then use that for STARVER
         starver = str(mjd)
     logger.info('Version='+starver)
-
 
     # Output directory
     load = apload.ApLoad(apred=apred,telescope=telescope)
@@ -201,23 +208,54 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     startab['sigfib'] = sigfib
     
     # Select good visit spectra
-    gd, = np.where(((allvisits['starflag'] & starmask.badval()) == 0) &
+    gd, = np.where(((allvisits['visitflag'] & starmask.badval()) == 0) &
                    (allvisits['snr'] > snmin) )
+    # Print out information on bad/excluded visits
+    if len(gd)<len(allvisits):
+        bd = np.delete(np.arange(len(allvisits)),gd)
+        logger.info('BAD/excluded visits ('+str(len(bd))+')')
+        logger.info(90*'-')
+        logger.info('NUM                   NAME                        SNR     VISITFLAG      VISITFLAGS')
+        logger.info(90*'-')
+        for i in range(len(bd)):
+            name = os.path.basename(allvisits['file'][bd[i]])
+            visitflag = allvisits['visitflag'][bd[i]]
+            logger.info('{:3d} {:s} {:6.2f} {:8d} {:s}'.format(i+1,name,allvisits['snr'][bd[i]],
+                                                               visitflag,starmask.getname(visitflag)))
+        logger.info(90*'-')
+                        
     # No good visits, but still write to star table
     if len(gd)==0:
         logger.info('No visits passed QA cuts')
         # Add starflag and andflag
         starflag,andflag = np.uint64(0),np.uint64(0)
         for v in allvisits:
-            starflag |= v['starflag'] # bitwise OR
-            andflag &= v['starflag']  # bitwise AND
+            starflag |= v['visitflag'] # bitwise OR
+            andflag &= v['visitflag']  # bitwise AND
         starflag |= starmask.getval('RV_FAIL')
         andflag |= starmask.getval('RV_FAIL')
         startab['starflag'] = starflag
         startab['andflag'] = andflag
+        allvisits['visitflag'] |= starmask.getval('RV_FAIL')  # flag rv_fail
+        allvisits['starver'] = starver
+        for i in range(len(allvisits)):
+            allvisits['visitflags'][i] = starmask.getname(allvisits['visitflag'][i])
+        allvisits['goodvisit'] = False
         # Load star summary information into database
-        dbingest(startab,None)
+        dbingest(startab,allvisits)
         return
+    # Write rows for bad visits in rv_visit table
+    if len(gd)<len(allvisits):
+        bd = np.delete(np.arange(len(allvisits)),gd)
+        badvisits = allvisits[bd]
+        badvisits['visitflag'] |= starmask.getval('RV_FAIL')  # flag rv_fail
+        badvisits['starver'] = starver
+        for i in range(len(badvisits)):
+            badvisits['visitflags'][i] = starmask.getname(badvisits['visitflag'][i])
+        badvisits['goodvisit'] = False
+        logger.info('Updating RV_VISIT table for '+str(len(bd))+' bad visits')
+        dbingest(None,badvisits)
+        
     logger.info('%d visit(s) passed QA cuts' % len(gd))
     
     # Initialize STARVISITS which will hold all visit-level information
@@ -229,7 +267,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     # Add STARVER
     starvisits['starver'] = starver
     # Flag all visits as RV_FAIL to start with, will remove if they worked okay
-    starvisits['starflag'] |= starmask.getval('RV_FAIL')
+    starvisits['visitflag'] |= starmask.getval('RV_FAIL')
     # Initialize visit RV tags
     for col in ['vtype','vrel','vrelerr','vrad','bc','chisq','rv_teff','rv_tefferr','rv_logg','rv_loggerr','rv_feh','rv_feherr']:
         if col == 'vtype':
@@ -246,7 +284,6 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     rvtab = Column(name='rvtab',dtype=Table,length=len(starvisits))
     starvisits.add_column(rvtab)
     starvisits['goodvisit'] = False   #  boolean flag to starvisits that it was used in the combination
-
     
     # Run Doppler with dorv() on the good visits
     try:
@@ -261,9 +298,9 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     visits = []
     ncomponents = 0
     logger.info('Doppler results and QA')
-    logger.info('---------------------------------------------------------------------------')
-    logger.info('NUM        NAME                N_COMPONENTS    VRAD-XCORR_VRAD     STARFLAG')
-    logger.info('---------------------------------------------------------------------------')
+    logger.info('-----------------------------------------------------------------------------')
+    logger.info('NUM        NAME                N_COMPONENTS    VRAD-XCORR_VRAD     VISITFLAGS')
+    logger.info('-----------------------------------------------------------------------------')
     for i,(v,g) in enumerate(zip(dopvisitstr,gaussout)) :
         # Match by filename components in case there was an error reading in doppler
         name = os.path.basename(v['filename'])
@@ -281,7 +318,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
             continue
         visits.append(vind)
         # Remove RV_FAIL that we added above
-        starvisits['starflag'][vind] &= ~starmask.getval('RV_FAIL')
+        starvisits['visitflag'][vind] &= ~starmask.getval('RV_FAIL')
         # Add Doppler outputs
         starvisits['vrel'][vind] = v['vrel']
         starvisits['vrelerr'][vind] = v['vrelerr']
@@ -293,7 +330,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         starvisits['rv_ccpfwhm'][vind] = v['ccpfwhm']
         starvisits['rv_autofwhm'][vind] = v['autofwhm']
         if starvisits['rv_autofwhm'][vind] > 300:
-            starvisits['starflag'][vind] |= starmask.getval('SUSPECT_BROAD_LINES')
+            starvisits['visitflag'][vind] |= starmask.getval('SUSPECT_BROAD_LINES')
         starvisits['chisq'][vind] = v['chisq']
         starvisits['rv_teff'][vind] = v['teff']
         starvisits['rv_tefferr'][vind] = v['tefferr']
@@ -306,7 +343,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         else:
             starvisits['n_components'][vind] = g['N_components']
         if starvisits['n_components'][vind] > 1 :
-            starvisits['starflag'][vind] |= starmask.getval('MULTIPLE_SUSPECT')
+            starvisits['visitflag'][vind] |= starmask.getval('MULTIPLE_SUSPECT')
             n = len(g['best_fit_parameters'])//3
             gd, = np.where(np.array(g['best_fit_parameters'])[0:n] > 0)
             rv_comp = np.array(g['best_fit_parameters'])[2*n+gd]
@@ -320,17 +357,17 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         else:
             bd_diff = 50
         if (np.abs(starvisits['vrad'][vind]-starvisits['xcorr_vrad'][vind]) > bd_diff) :
-            starvisits['starflag'][vind] |= starmask.getval('RV_REJECT')
+            starvisits['visitflag'][vind] |= starmask.getval('RV_REJECT')
         elif (np.isclose(starvisits['vrad'][vind],starvisits['xcorr_vrad'][vind])==False) :
-            starvisits['starflag'][vind] |= starmask.getval('RV_SUSPECT')
+            starvisits['visitflag'][vind] |= starmask.getval('RV_SUSPECT')
         logger.info('{:3d} {:s} {:3d} {:.3f} {:s}'.format(i+1,name,starvisits['n_components'][vind],
                                                           starvisits['vrad'][vind]-starvisits['xcorr_vrad'][vind],
-                                                          starmask.getname(starvisits['starflag'][vind])))
+                                                          starmask.getname(starvisits['visitflag'][vind])))
     logger.info('---------------------------------------------------------------------------')
 
-    # Set STARFLAGS for the visits (successful and failed ones)
+    # Set VISITFLAGS for the visits (successful and failed ones)
     for i in range(len(starvisits)):
-        starvisits['starflags'][i] = starmask.getname(starvisits['starflag'][i])
+        starvisits['visitflags'][i] = starmask.getname(starvisits['visitflag'][i])
 
 
     # Compute final star-level values
@@ -347,8 +384,8 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     starflag = startab['starflag']
     andflag = startab['andflag']
     for v in starvisits:
-        starflag |= v['starflag']
-        andflag &= v['starflag']
+        starflag |= v['visitflag']
+        andflag &= v['visitflag']
     startab['starflags'] = starmask.getname(startab['starflag'])
     startab['andflags'] = starmask.getname(startab['andflag'])
 
@@ -366,7 +403,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
     gdvisits = []
     if len(visits)>0:
         visits = np.array(visits)
-        gdrv, = np.where((starvisits['starflag'][visits] & starmask.getval('RV_REJECT')) == 0)
+        gdrv, = np.where((starvisits['visitflag'][visits] & starmask.getval('RV_REJECT')) == 0)
         ngdrv = len(gdrv)
         if ngdrv>0:
             gdvisits = visits[gdrv]
@@ -419,7 +456,7 @@ def doppler_rv(star,apred,telescope,mjd=None,nres=[5,4.25,3.5],windows=None,twea
         startab['snr'] = apstar.header['SNR']
     else:
         logger.info('No good visits for '+star)
-        
+    
     # Load information into the database
     dbingest(startab,starvisits)
         
@@ -494,7 +531,7 @@ def dorv(allvisit,starver,obj=None,telescope=None,apred=None,clobber=False,verbo
             logger.info('Spectrum {:d} has all pixels masked'.format(i+1))
             spec.snr = 0
             allvisit['snr'][i] = 0
-            allvisit['starflag'][i] += (allvisit['starflag'][i] | starmask.getval('RV_FAIL'))
+            allvisit['visitflag'][i] += (allvisit['visitflag'][i] | starmask.getval('RV_FAIL'))
             
         if windows is not None :
             # If we have spectral windows to mask, do so here
@@ -677,6 +714,11 @@ def dop_plot(outdir,obj,dopout,decomp=None) :
     sumstr,finalstr,bmodel,specmlist = dopout
 
     matplotlib.use('Agg')
+
+    # Character size
+    font = {'size': 14}
+    matplotlib.rc('font', **font)
+    
     n = len(bmodel)
     # Plot final spectra and final models
     # full spectrum
@@ -739,7 +781,8 @@ def dop_plot(outdir,obj,dopout,decomp=None) :
                 ax[i].plot(x,gaussian(*pars)(x))
                 if pars[0] > 0 : color='k'
                 else : color='r'
-                ax[i].text(0.1,0.8-j*0.1,'{:8.1f}{:8.1f}{:8.1f}'.format(*pars),transform=ax[i].transAxes,color=color)
+                ax[i].text(0.01,0.8-j*0.1,'{:8.1f}{:8.1f}{:8.1f}'.format(*pars),
+                           transform=ax[i].transAxes,color=color,ha='left')
     fig.savefig(outdir+'/'+obj+'_ccf.png')
     plt.close()
 
@@ -856,6 +899,10 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
         bd, = np.where((stack.bitmask[i,:] & pixelmask.getval('SIG_SKYLINE')) > 0)
         if len(bd) > 0: stack.err[i,bd] *= np.sqrt(100)
 
+        # downweight spectrum if MTPFLUX_LT_50 bit set
+        if visit['visitflag'] & starmask.getval('MTPFLUX_LT_50'):
+            stack.err[i,:] *= 3.
+        
         if plot:
             ax[0].plot(norm.apStarWave(),stack.flux[i,:])
             ax[1].plot(norm.apStarWave(),stack.flux[i,:]/stack.err[i,:])
@@ -863,7 +910,7 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
             pdb.set_trace()
 
         # Accumulate for header of combined frame. Turn off visit specific RV flags first
-        visitflag = visit['starflag'] & ~starmask.getval('RV_REJECT') & ~starmask.getval('RV_SUSPECT')
+        visitflag = visit['visitflag'] & ~starmask.getval('RV_REJECT') & ~starmask.getval('RV_SUSPECT')
         starflag |= visitflag
         andflag &= visitflag
         if visit['survey'] == 'apogee' :
@@ -1060,7 +1107,7 @@ def visitcomb(allvisit,starver,load=None, apred='r13',telescope='apo25m',nres=[5
         if np.isfinite(visit_vrad)==False: visit_vrad = 'NaN'
         apstar.header['VRAD{:d}'.format(i)] = (visit_vrad,' Barycentric velocity (km/s), visit {:d}'.format(i))
         apstar.header['SNRVIS{:d}'.format(i)] = (visit['snr'],' Signal/Noise ratio, visit {:d}'.format(i))
-        apstar.header['FLAG{:d}'.format(i)] = (visit['starflag'],' STARFLAG for visit {:d}'.format(i))
+        apstar.header['FLAG{:d}'.format(i)] = (visit['visitflag'],' VISITFLAG for visit {:d}'.format(i))
         apstar.header.insert('SFILE{:d}'.format(i),('COMMENT','VISIT {:d} INFORMATION'.format(i)))
 
     # Fix any NaNs in the header, astropy doesn't allow them
@@ -1169,14 +1216,14 @@ def dbingest(startab,starvisits):
     db = apogeedb.DBSession()
     
     # Load star table
-    db.ingest('star',startab)   # load summary information into "star" table
-    
+    if startab is not None:
+        db.ingest('star',startab)   # load summary information into "star" table
 
     # Load visit RV information into "rv_visit" table
     #  get star_pk from "star" table
     if starvisits is not None:
-        starout = db.query('star',where="apogee_id='"+startab['apogee_id'][0]+"' and apred_vers='"+startab['apred_vers'][0]+"' "+\
-                           "and telescope='"+startab['telescope'][0]+"' and starver='"+startab['starver'][0]+"'")
+        starout = db.query('star',where="apogee_id='"+starvisits['apogee_id'][0]+"' and apred_vers='"+starvisits['apred_vers'][0]+"' "+\
+                           "and telescope='"+starvisits['telescope'][0]+"' and starver='"+starvisits['starver'][0]+"'")
         starvisits['star_pk'] = starout['pk'][0]
         # Remove some unnecessary columns (duplicates what's in visit table)
         delcols = ['target_id','objtype','survey', 'field', 'design', 'sdss_id', 'programname',
@@ -1191,7 +1238,7 @@ def dbingest(startab,starvisits):
                    'gaia_pmdec', 'gaia_pmdec_error', 'gaia_gmag',
                    'gaia_gerr', 'gaia_bpmag', 'gaia_bperr', 'gaia_rpmag', 'gaia_rperr',
                    'sdssv_apogee_target0', 'firstcarton',
-                   'targflags', 'starflag', 'starflags', 'created', 'rvtab','too']
+                   'targflags', 'created', 'rvtab','too','delta_ra','delta_dec','relflux','mtpflux']
         visits = starvisits.copy()  # make a local copy
         for c in delcols:
             if c in visits.dtype.names:
@@ -1202,16 +1249,17 @@ def dbingest(startab,starvisits):
 
         db.ingest('rv_visit',np.array(visits))   # Load the visit information into the table  
 
-        # Need to update starflag/starflags in visit table
-        delcols = ['starver','vtype','vrel','vrelerr','vrad','bc','chisq','rv_teff',
-                   'rv_tefferr','rv_logg','rv_loggerr','rv_feh','rv_feherr',
-                   'xcorr_vrel','xcorr_vrelerr','xcorr_vrad','rv_ccpfwhm','rv_autofwhm',
-                   'n_components','rv_components','rvtab','goodvisit','star_pk']
-        visits = starvisits.copy()
-        for c in delcols:
-            if c in visits.dtype.names:
-                del visits[c]
-        db.ingest('visit',np.array(visits))
+        # NO, the visit table should not be changed/immutable
+        ## Need to update visitflag/visitflags in visit table
+        #delcols = ['starver','vtype','vrel','vrelerr','vrad','bc','chisq','rv_teff',
+        #           'rv_tefferr','rv_logg','rv_loggerr','rv_feh','rv_feherr',
+        #           'xcorr_vrel','xcorr_vrelerr','xcorr_vrad','rv_ccpfwhm','rv_autofwhm',
+        #           'n_components','rv_components','rvtab','goodvisit','star_pk']
+        #visits = starvisits.copy()
+        #for c in delcols:
+        #    if c in visits.dtype.names:
+        #        del visits[c]
+        #db.ingest('visit',np.array(visits))
         
     # Close db session
     db.close()

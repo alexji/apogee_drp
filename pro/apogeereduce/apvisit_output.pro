@@ -1,4 +1,5 @@
-pro apvisit_output,frame,plugmap,shiftstr,pairstr,silent=silent,stp=stp,single=single,mjdfrac=mjdfrac,survey=survey
+pro apvisit_output,frame,plugmap,shiftstr,pairstr,silent=silent,stp=stp,single=single,$
+                   mjdfrac=mjdfrac,survey=survey,relflux=relflux
 
 ;+
 ;
@@ -17,6 +18,7 @@ pro apvisit_output,frame,plugmap,shiftstr,pairstr,silent=silent,stp=stp,single=s
 ;  /single       Single star.  Skip making apPlate files.
 ;  =mjdfrac      Floating point MJD with fractional part of the day.
 ;  =survey       Survey name to add to headers.
+;  =relflux      Relative flux from domeflat.
 ;  /silent       Don't print anything to the screen.
 ;  /stp          Stop at the end of the program.
 ;
@@ -73,6 +75,7 @@ mjd = plugmap.mjd
 platemjd5 = strtrim(plate,2)+'-'+strtrim(mjd,2)
 locid = plugmap.locationid
 field = strtrim(plugmap.field,2)
+telescope = strtrim(dirs.telescope,2)
 
 ;; FPS
 if plugmap.mjd ge 59556 then fps=1 else fps=0
@@ -168,7 +171,7 @@ if not keyword_set(single) then begin
     sxaddpar,header,'LOCID',locid,' Location ID of field'
     if keyword_set(single) then $
       sxaddpar,header,'TELESCOP','apo1m',' Telescope' else $
-      sxaddpar,header,'TELESCOP','apo25m',' Telescope'
+      sxaddpar,header,'TELESCOP',telescope,' Telescope'
 
     ; Create filename
     ;   apPlate-[abc]-PLATE4-MJD5.fits 
@@ -359,6 +362,12 @@ endif   ;; not single
 ;##############################################################
 ;  OUTPUT THE INDIVIDUAL VISIT SPECTRA
 ;##############################################################
+if n_elements(relflux) gt 0 then begin
+  mtpflux = relflux
+  for i=0,9 do mtpflux[i*30:i*30+29] = median(relflux[i*30:i*30+29])
+  relflux = relflux/max(relflux)
+  mtpflux = mtpflux/max(mtpflux)
+endif
 
 ; Fiber Loop
 For i=0,nfibers-1 do begin
@@ -450,7 +459,7 @@ For i=0,nfibers-1 do begin
     sxaddpar,header,'PLATE',plate,' Plate ID'
     if keyword_set(single) then $
       sxaddpar,header,'TELESCOP','apo1m',' Telescope' else $
-      sxaddpar,header,'TELESCOP','apo25m',' Telescope'
+      sxaddpar,header,'TELESCOP',telescope,' Telescope'
     sxaddpar,header,'MJD5',mjd,' MJD of observation'
     sxaddpar,header,'FIBERID',ifiberid,' APOGEE Fiber ID 1-300'
     sxaddpar,header,'DATE-OBS',sxpar(frame.(0).header,'DATE-OBS'),' Observation timestamp'
@@ -466,15 +475,19 @@ For i=0,nfibers-1 do begin
 
     ; Add star information
     sxaddpar,header,'OBJID',strtrim(tmass_name,2),' Object ID'
-    sxaddpar,header,'OBJTYPE',fiberobjtype,' Object type'
+    sxaddpar,header,'OBJTYPE',strtrim(fiberobjtype,2),' Object type'
     sxaddpar,header,'RA',fiber_ra,' targeting right ascension, deg, J2000'
     sxaddpar,header,'DEC',fiber_dec,' targeting declination, deg, J2000'
     sxaddpar,header,'JMAG',plugmap.fiberdata[iplugind].jmag,' 2MASS J magnitude'
     sxaddpar,header,'HMAG',plugmap.fiberdata[iplugind].hmag,' 2MASS H magnitude'
     sxaddpar,header,'KMAG',plugmap.fiberdata[iplugind].kmag,' 2MASS Ks magnitude'
-    snr=median(frame.(1).flux[*,ifiber]/frame.(1).err[*,ifiber])
+    gdpix = where(frame.(1).flux[*,ifiber] > 0 and frame.(1).err[*,ifiber] > 0 and $
+                  (frame.(1).mask[*,ifiber] and badmask()) eq 0,ngdpix)
+    if ngdpix gt 0 then begin
+       snr=median(frame.(1).flux[gdpix,ifiber]/frame.(1).err[gdpix,ifiber])
+    endif else snr=0.0
     sxaddpar,header,'SNR',snr,' median S/N, middle chip'
-    if keyword_set(survey) then sxaddpar,header,'SURVEY',survey,' Survey definition (for targeting flags)'
+    if keyword_set(survey) then sxaddpar,header,'SURVEY',strtrim(survey,2),' Survey definition (for targeting flags)'
     sxaddpar,header,'TARG1',targ1,' First APOGEE targeting flag (bitwise, see docs)'
     sxaddpar,header,'TARG2',targ2,' Second APOGEE targeting flag (bitwise, see docs)'
     sxaddpar,header,'TARG3',targ3,' Third APOGEE targeting flag (bitwise, see docs)'
@@ -506,6 +519,12 @@ For i=0,nfibers-1 do begin
       sxaddpar,header,'CATEGORY',plugmap.fiberdata[iplugind].category,' SDSS-V target category'
     endif
 
+    ; add keywords for relative fluxes from dome flat if given
+    if n_elements(relflux) gt 0 then begin
+      sxaddpar,header,'RELFLUX',relflux[ifiber],' Relative flux of fiber in flat to max'
+      sxaddpar,header,'MTPFLUX',mtpflux[ifiber],' Relative flux of MTP in flat to max'
+    endif
+    
     ; Start a FLAG for this object
     flag = 0L
     ; is this low S/N?
@@ -518,6 +537,12 @@ For i=0,nfibers-1 do begin
     if hplus lt -5 or hminus lt -5 then flag=flag or starflagval('VERY_BRIGHT_NEIGHBOR') else $
     if hplus lt -2.5 or hminus lt -2.5 then flag=flag or starflagval('BRIGHT_NEIGHBOR')
 
+    ; MTP low throughput?
+    if n_elements(relflux) gt 0 then begin
+      if mtpflux[ifiber] lt 0.75 then flag=flag or starflagval('MTPFLUX_LT_75')
+      if mtpflux[ifiber] lt 0.5 then flag=flag or starflagval('MTPFLUX_LT_50')
+    endif
+    
     ; Get the pixel mask
     mask = intarr(npix,3)
     flux = fltarr(npix,3)
@@ -555,7 +580,7 @@ For i=0,nfibers-1 do begin
     if float(nbad)/n_elements(mask) gt 0.2 then flag = flag OR starflagval('BAD_PIXELS')
 
     ; Add to header
-    sxaddpar,header,'STARFLAG',flag,' Star data quality flag'
+    sxaddpar,header,'VISITFLG',flag,' Visit data quality flag'
 
     ; Add flux correction factor
     if tag_exist(frame,'FLUXCORR') then begin

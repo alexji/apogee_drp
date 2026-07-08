@@ -4,6 +4,7 @@ import os
 import shutil
 from glob import glob
 import sys
+from numpy.lib import recfunctions as rfn
 
 from dlnpyutils import utils as dln
 from ..utils import spectra,yanny,apload,platedata,plan,email,info,slurm as slrm,bitmask
@@ -1020,8 +1021,8 @@ def create_sumfiles_mjd(apred,telescope,mjd5,logger=None):
              'sdss5_target_catalogids', 'sdss5_target_carton_pks', 'sdss5_target_cartons', 'sdss5_target_flagshex',
              'gaia_release', 'gaia_plx', 'gaia_plx_error', 'gaia_pmra', 'gaia_pmra_error',
              'gaia_pmdec', 'gaia_pmdec_error', 'gaia_gmag', 'gaia_gerr', 'gaia_bpmag', 'gaia_bperr',
-             'gaia_rpmag', 'gaia_rperr', 'sdssv_apogee_target0', 'firstcarton', 'targflags', 'snr', 'starflag', 
-             'starflags','dateobs','jd','exptime']
+             'gaia_rpmag', 'gaia_rperr', 'sdssv_apogee_target0', 'firstcarton', 'targflags', 'snr', 'visitflag', 
+             'visitflags','dateobs','jd','exptime']
     rvcols = ['starver', 'bc', 'vtype', 'vrel', 'vrelerr', 'vrad', 'chisq', 'rv_teff', 'rv_feh',
               'rv_logg', 'xcorr_vrel', 'xcorr_vrelerr', 'xcorr_vrad', 'n_components', 'rv_components']
 
@@ -1042,6 +1043,11 @@ def create_sumfiles_mjd(apred,telescope,mjd5,logger=None):
     logger.info(str(len(allstarmjd))+' stars for '+str(mjd5))
     Table(allstarmjd).write(allstarmjdfile,overwrite=True)
 
+    # rv_components can sometimes be an object type
+    if len(allvisitmjd)>0:
+        if allvisitmjd.dtype['rv_components'] == np.object:
+            allvisitmjd = Table(allvisitmjd)
+            allvisitmjd['rv_components'] = np.zeros(len(allvisitmjd),dtype=np.dtype((np.float32,3)))    
     allvisitfile = load.filename('allVisit').replace('.fits','-'+telescope+'.fits')
     allvisitmjdfile = allvisitfile.replace('allVisit','allVisitMJD').replace('.fits','-'+str(mjd5)+'.fits')
     allvisitmjdfile = mjdsumdir+'/'+os.path.basename(allvisitmjdfile)
@@ -1169,18 +1175,19 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
     # Same thing for visit except that we'll get the multiple visit rows returned for each unique star row
     #   Get more info by joining with the visit table.
     vcols = ['apogee_id', 'target_id', 'apred_vers','file', 'uri', 'fiberid', 'plate', 'mjd', 'telescope', 'survey',
-             'field', 'programname', 'healpix', 'too', 'ra', 'dec', 'glon', 'glat', 'jmag', 'jerr', 'hmag',
+             'field', 'programname', 'healpix', 'too', 'delta_ra', 'delta_dec', 'ra', 'dec',
+             'glon', 'glat', 'relflux', 'mtpflux', 'jmag', 'jerr', 'hmag',
              'herr', 'kmag', 'kerr', 'src_h', 'pmra', 'pmdec', 'pm_src', 'apogee_target1', 'apogee_target2', 'apogee_target3',
              'apogee_target4', 'catalogid', 'sdss_id', 'ra_sdss_id', 'dec_sdss_id', 'sdss5_target_pks',
              'sdss5_target_catalogids', 'sdss5_target_carton_pks', 'sdss5_target_cartons', 'sdss5_target_flagshex',
              'brightneicount', 'brightneiflag', 'brightneifluxfrac',
              'gaia_release', 'gaia_plx', 'gaia_plx_error', 'gaia_pmra', 'gaia_pmra_error',
              'gaia_pmdec', 'gaia_pmdec_error', 'gaia_gmag', 'gaia_gerr', 'gaia_bpmag', 'gaia_bperr',
-             'gaia_rpmag', 'gaia_rperr', 'sdssv_apogee_target0', 'firstcarton', 'targflags', 'snr', 'starflag', 
-             'starflags','dateobs','jd','exptime']
-    rvcols = ['starver', 'bc', 'vtype', 'vrel', 'vrelerr', 'vrad', 'chisq', 'rv_teff', 'rv_feh',
-              'rv_logg', 'xcorr_vrel', 'xcorr_vrelerr', 'xcorr_vrad', 'rv_ccpfwhm', 'rv_autofwhm',
-              'n_components', 'rv_components', 'goodvisit']
+             'gaia_rpmag', 'gaia_rperr', 'sdssv_apogee_target0', 'firstcarton', 'targflags', 'snr',
+             'dateobs','jd','exptime']
+    rvcols = ['starver', 'visitflag', 'visitflags', 'bc', 'vtype', 'vrel', 'vrelerr', 'vrad', 'chisq',
+              'rv_teff', 'rv_feh','rv_logg', 'xcorr_vrel', 'xcorr_vrelerr', 'xcorr_vrad', 'rv_ccpfwhm',
+              'rv_autofwhm','n_components', 'rv_components', 'goodvisit']
     
 
     # Straight join query of visit and rv_visit
@@ -1189,6 +1196,7 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
     sql += " where v.apred_vers='"+apred+"' and v.telescope='"+telescope+"'"
     logger.info('Getting all of the visit table information')
     visit = db.query(sql=sql)
+    db.close()
     
     # Remove bad apogee_id names
     two = np.array([a[:2] for a in visit['apogee_id']])
@@ -1196,18 +1204,30 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
     if len(bad)>0:
         visit = np.delete(visit,bad)
 
-    # Fix STARFLAG for stars where Doppler crashed
+    # Fix VISITFLAG for stars where Doppler crashed
     badrv, = np.where(~np.isfinite(allstar['vrad']))
     vindex = dln.create_index(visit['apogee_id'])
     _,ind1,ind2 = np.intersect1d(allstar['apogee_id'][badrv],vindex['value'],
                                  return_indices=True)
-    for i in range(len(ind1)):
-        ind = vindex['index'][vindex['lo'][i]:vindex['hi'][i]+1]
-        visit['starflag'][ind] |= starmask.getval('RV_FAIL')
-
-    # Remake STARFLAGS
-    for i in range(len(visit)):
-        visit['starflags'][i] = starmask.getname(visit['starflag'][i])
+    for i in range(len(ind2)):
+        ind = vindex['index'][vindex['lo'][ind2[i]]:vindex['hi'][ind2[i]]+1]
+        visit['visitflag'][ind] |= starmask.getval('RV_FAIL')
+    # I'm not sure this is even needed anymore
+        
+    # Remake VISITFLAGS from the rv_visit VISITFLAG
+    gd, = np.where(visit['visitflag'] >= 0)
+    visitflags = len(visit)*['']
+    for i in range(len(gd)):
+        #visit['visitflags'][gd[i]] = starmask.getname(visit['visitflag'][gd[i]])
+        visitflags[gd[i]] = starmask.getname(visit['visitflag'][gd[i]])
+    visitflags = np.array(visitflags)
+    # need to change length of VISITFLAGS in visit array
+    if visitflags.dtype.itemsize > visit['visitflags'].dtype.itemsize:
+        visit = Table(visit,copy=False)
+        visit['visitflags'] = visitflags
+        visit = visit.as_array()
+    else:
+        visit['visitflags'] = visitflags
         
     # Fix bad STARVER values
     #bdstarver, = np.where(np.char.array(visit['starver']) == '')
@@ -1277,9 +1297,6 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
         nustars = len(np.unique(allvisit['apogee_id']))
         logger.info(str(nustars)+' of '+str(len(np.unique(visit['apogee_id'])))+' stars left')
         
-    # Use visit_latest, this can sometimes take forever
-    #cols = ','.join(vcols+rvcols)        
-    #visit = db.query('visit_latest',cols=cols,where="apred_vers='"+apred+"' and telescope='"+telescope+"'")
     # rv_components can sometimes be an object type
     if allvisit.dtype['rv_components'] == np.object:
         allvisit = Table(allvisit)
@@ -1290,8 +1307,6 @@ def create_sumfiles(apred,telescope,mjd5=None,maxmjd=None,logger=None):
     if os.path.exists(os.path.dirname(allvisitfile))==False:
         os.makedirs(os.path.dirname(allvisitfile),exist_ok=True)
     Table(allvisit).write(allvisitfile,overwrite=True)
-
-    db.close()
 
     
     # Nightly summary files
@@ -1387,8 +1402,8 @@ def create_sumfiles_carton(apred,telescope,carton,logger=None):
              'herr', 'kmag', 'kerr', 'src_h', 'pmra', 'pmdec', 'pm_src', 'apogee_target1', 'apogee_target2', 'apogee_target3',
              'apogee_target4', 'catalogid', 'sdss_id', 'gaia_release', 'gaia_plx', 'gaia_plx_error', 'gaia_pmra', 'gaia_pmra_error',
              'gaia_pmdec', 'gaia_pmdec_error', 'gaia_gmag', 'gaia_gerr', 'gaia_bpmag', 'gaia_bperr',
-             'gaia_rpmag', 'gaia_rperr', 'sdssv_apogee_target0', 'firstcarton', 'targflags', 'snr', 'starflag', 
-             'starflags','dateobs','jd','exptime']
+             'gaia_rpmag', 'gaia_rperr', 'sdssv_apogee_target0', 'firstcarton', 'targflags', 'snr', 'visitflag', 
+             'visitflags','dateobs','jd','exptime']
     rvcols = ['starver', 'bc', 'vtype', 'vrel', 'vrelerr', 'vrad', 'chisq', 'rv_teff', 'rv_feh',
               'rv_logg', 'xcorr_vrel', 'xcorr_vrelerr', 'xcorr_vrad', 'n_components', 'rv_components']
     
@@ -4132,8 +4147,10 @@ def runqa(load,mjds,slurmpars,clobber=False,logger=None,nomonitor=False):
     # Run monitor page
     #  always runs on all MJDs
     if nomonitor==False:
-        monitor.monitor(instrument=instrument, apred=apred)
-
+        try:
+            monitor.monitor(instrument=instrument, apred=apred)
+        except:
+            traceback.print_exc()
     
 def summary_email(observatory,apred,mjd,steps,chkmaster=None,chk3d=None,chkcal=None, 
                   planfiles=None,chkexp=None,chkvisit=None,chkrv=None,logfile=None,slurmpars=None,
